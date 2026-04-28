@@ -111,6 +111,7 @@ class UsageInfo(OpenAIBaseModel):
 class RequestResponseMetadata(BaseModel):
     request_id: str
     final_usage_info: UsageInfo | None = None
+    final_response: Any | None = None
 
 
 class JsonSchemaResponseFormat(OpenAIBaseModel):

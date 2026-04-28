@@ -33,6 +33,7 @@ from vllm.entrypoints.openai.engine.protocol import GenerationError
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.openai.server_utils import (
+    RequestResponseArtifactWriter,
     engine_error_handler,
     exception_handler,
     generation_error_handler,
@@ -41,6 +42,7 @@ from vllm.entrypoints.openai.server_utils import (
     lifespan,
     log_response,
     validation_exception_handler,
+    write_request_response_artifact,
 )
 from vllm.entrypoints.sagemaker.api_router import sagemaker_standards_bootstrap
 from vllm.entrypoints.serve.elastic_ep.middleware import (
@@ -272,6 +274,12 @@ def build_app(
         from vllm.entrypoints.openai.server_utils import XRequestIdMiddleware
 
         app.add_middleware(XRequestIdMiddleware)
+
+    if args.request_response_output_dir:
+        app.state.request_response_artifact_writer = RequestResponseArtifactWriter(
+            args.request_response_output_dir
+        )
+        app.middleware("http")(write_request_response_artifact)
 
     # Add scaling middleware to check for scaling state
     app.add_middleware(ScalingMiddleware)

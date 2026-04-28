@@ -145,6 +145,9 @@ class BaseFrontendArgs:
     """If set to True, log model outputs (generations).
     Requires `--enable-log-requests`. As with `--enable-log-requests`,
     information is only logged at INFO level at maximum."""
+    request_response_output_dir: str | None = None
+    """If set, save each HTTP request and response to a JSON artifact in
+    this directory. Files are named with UTC ISO 8601 timestamps."""
     enable_log_deltas: bool = True
     """If set to False, output deltas will not be logged. Relevant only if 
     --enable-log-outputs is set.

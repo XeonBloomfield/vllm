@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import base64
 import hashlib
 import json
 import secrets
@@ -8,7 +9,10 @@ import uuid
 from argparse import Namespace
 from collections.abc import Awaitable
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from http import HTTPStatus
+from pathlib import Path
+from typing import Any
 
 import pydantic
 from fastapi import FastAPI, HTTPException, Request
@@ -33,6 +37,14 @@ from vllm.utils.gc_utils import freeze_gc_heap
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 logger = init_logger("vllm.entrypoints.openai.server_utils")
+
+_REDACTED_HEADERS = {
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "set-cookie",
+    "x-api-key",
+}
 
 
 class AuthenticationMiddleware:
@@ -112,6 +124,130 @@ class XRequestIdMiddleware:
             await send(message)
 
         return self.app(scope, receive, send_with_request_id)
+
+
+def _sanitize_headers(headers: Headers | MutableHeaders) -> dict[str, str]:
+    return {
+        key.lower(): "<redacted>" if key.lower() in _REDACTED_HEADERS else value
+        for key, value in headers.items()
+    }
+
+
+def _serialize_http_body(body: bytes, content_type: str | None) -> dict[str, Any] | None:
+    if not body:
+        return None
+
+    normalized_content_type = (content_type or "").split(";", 1)[0].strip().lower()
+
+    if normalized_content_type == "text/event-stream":
+        decoder = SSEDecoder()
+        return {
+            "kind": normalized_content_type,
+            "text": body.decode("utf-8", errors="replace"),
+            "events": decoder.decode_chunk(body),
+        }
+
+    if normalized_content_type.endswith("+json") or normalized_content_type in {
+        "application/json",
+        "application/problem+json",
+    }:
+        try:
+            return {
+                "kind": "json",
+                "data": json.loads(body),
+            }
+        except json.JSONDecodeError:
+            pass
+
+    try:
+        return {
+            "kind": "text",
+            "text": body.decode("utf-8"),
+        }
+    except UnicodeDecodeError:
+        return {
+            "kind": "base64",
+            "data": base64.b64encode(body).decode("ascii"),
+        }
+
+
+class RequestResponseArtifactWriter:
+    def __init__(self, output_dir: str) -> None:
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    def _build_request_payload(
+        self,
+        request: Request,
+        request_body: bytes,
+    ) -> dict[str, Any]:
+        return {
+            "method": request.method,
+            "path": request.url.path,
+            "query": request.url.query,
+            "headers": _sanitize_headers(request.headers),
+            "content_type": request.headers.get("content-type"),
+            "body": _serialize_http_body(
+                request_body,
+                request.headers.get("content-type"),
+            ),
+        }
+
+    def _build_response_payload(
+        self,
+        request: Request,
+        response,
+        response_body: bytes,
+    ) -> dict[str, Any]:
+        final_response = None
+        request_metadata = getattr(request.state, "request_metadata", None)
+        if request_metadata is not None:
+            final_response = getattr(request_metadata, "final_response", None)
+
+        if final_response is not None:
+            serialized_body = {
+                "kind": "json",
+                "data": final_response,
+            }
+        else:
+            serialized_body = _serialize_http_body(
+                response_body,
+                response.headers.get("content-type"),
+            )
+
+        return {
+            "status_code": response.status_code,
+            "headers": _sanitize_headers(response.headers),
+            "content_type": response.headers.get("content-type"),
+            "body": serialized_body,
+        }
+
+    def write(
+        self,
+        *,
+        request: Request,
+        request_body: bytes,
+        response,
+        response_body: bytes,
+    ) -> None:
+        created_at = datetime.now(timezone.utc)
+        created_at_iso = created_at.isoformat().replace("+00:00", "Z")
+        filename = created_at.strftime("%Y%m%dT%H%M%S.%fZ")
+        file_path = self.output_dir / f"{filename}.json"
+        if file_path.exists():
+            file_path = self.output_dir / f"{filename}-{secrets.token_hex(4)}.json"
+
+        payload = {
+            "timestamp": created_at_iso,
+            "request": self._build_request_payload(request, request_body),
+            "response": self._build_response_payload(
+                request, response, response_body
+            ),
+        }
+
+        with file_path.open("w", encoding="utf-8") as output_file:
+            json.dump(payload, output_file, ensure_ascii=False, indent=2)
+            output_file.write("\n")
 
 
 def load_log_config(log_config_file: str | None) -> dict | None:
@@ -312,6 +448,53 @@ async def log_response(request: Request, call_next):
         _log_streaming_response(response, response_body)
     else:
         _log_non_streaming_response(response_body)
+    return response
+
+
+async def write_request_response_artifact(request: Request, call_next):
+    request_body = await request.body()
+    response = await call_next(request)
+
+    artifact_writer: RequestResponseArtifactWriter = (
+        request.app.state.request_response_artifact_writer
+    )
+
+    if not hasattr(response, "body_iterator"):
+        artifact_writer.write(
+            request=request,
+            request_body=request_body,
+            response=response,
+            response_body=getattr(response, "body", b""),
+        )
+        return response
+
+    response_body_chunks: list[bytes] = []
+    original_body_iterator = response.body_iterator
+
+    async def recording_body_iterator():
+        try:
+            async for chunk in original_body_iterator:
+                chunk_bytes = (
+                    chunk if isinstance(chunk, bytes) else chunk.encode("utf-8")
+                )
+                response_body_chunks.append(chunk_bytes)
+                yield chunk
+        finally:
+            try:
+                artifact_writer.write(
+                    request=request,
+                    request_body=request_body,
+                    response=response,
+                    response_body=b"".join(response_body_chunks),
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to write request/response artifact for %s %s",
+                    request.method,
+                    request.url.path,
+                )
+
+    response.body_iterator = recording_body_iterator()
     return response
 
 

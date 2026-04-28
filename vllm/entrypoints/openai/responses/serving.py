@@ -2031,6 +2031,10 @@ class OpenAIServingResponses(OpenAIServing):
                 request_metadata,
                 created_time=created_time,
             )
+            if isinstance(final_response, ResponsesResponse):
+                request_metadata.final_response = final_response.model_dump(
+                    exclude_none=True
+                )
             yield _increment_sequence_number_and_return(
                 ResponseCompletedEvent(
                     type="response.completed",

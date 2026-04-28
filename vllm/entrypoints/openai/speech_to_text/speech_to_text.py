@@ -587,6 +587,7 @@ class OpenAISpeechToText(OpenAIServing):
 
         completion_tokens = 0
         num_prompt_tokens = 0
+        text_parts: list[str] = []
 
         include_usage = self.enable_force_include_usage or request.stream_include_usage
         include_continuous_usage = (
@@ -619,6 +620,7 @@ class OpenAISpeechToText(OpenAIServing):
                     # would need buffering to strip the prefix properly since
                     # deltas may split the tag across chunks.
                     delta_message = DeltaMessage(content=output.text)
+                    text_parts.append(output.text)
                     completion_tokens += len(output.token_ids)
 
                     if output.finish_reason is None:
@@ -679,6 +681,21 @@ class OpenAISpeechToText(OpenAIServing):
                 completion_tokens=completion_tokens,
                 total_tokens=num_prompt_tokens + completion_tokens,
             )
+
+            text = "".join(text_parts)
+            if self.task_type == "transcribe":
+                usage = {
+                    "type": "duration",
+                    "seconds": int(math.ceil(audio_duration_s)),
+                }
+                request_metadata.final_response = TranscriptionResponse(
+                    text=text,
+                    usage=usage,
+                ).model_dump(exclude_none=True)
+            else:
+                request_metadata.final_response = TranslationResponse(
+                    text=text
+                ).model_dump(exclude_none=True)
 
         except Exception as e:
             logger.exception("Error in %s stream generator.", self.task_type)

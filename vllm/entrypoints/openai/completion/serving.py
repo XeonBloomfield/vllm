@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import copy
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
@@ -280,6 +281,7 @@ class OpenAIServingCompletion(OpenAIServing):
         previous_num_tokens = [0] * num_choices * num_prompts
         has_echoed = [False] * num_choices * num_prompts
         num_prompt_tokens = [0] * num_prompts
+        final_res_batch: list[RequestOutput | None] = [None] * num_prompts
         num_cached_tokens = None
         first_iteration = True
 
@@ -290,6 +292,10 @@ class OpenAIServingCompletion(OpenAIServing):
 
         try:
             async for prompt_idx, res in result_generator:
+                if final_res_batch[prompt_idx] is None:
+                    final_res_batch[prompt_idx] = copy.deepcopy(res)
+                else:
+                    final_res_batch[prompt_idx].add(res, aggregate=True)
                 prompt_token_ids = res.prompt_token_ids
                 prompt_logprobs = res.prompt_logprobs
 
@@ -441,6 +447,25 @@ class OpenAIServingCompletion(OpenAIServing):
 
             # report to FastAPI middleware aggregate usage across all choices
             request_metadata.final_usage_info = final_usage_info
+
+            if all(final_res is not None for final_res in final_res_batch):
+                for i, final_res in enumerate(final_res_batch):
+                    assert final_res is not None
+                    if final_res.prompt is None:
+                        final_res.prompt = self._extract_prompt_text(engine_inputs[i])
+
+                final_response = self.request_output_to_completion_response(
+                    cast(list[RequestOutput], final_res_batch),
+                    request,
+                    request_id,
+                    created_time,
+                    model_name,
+                    tokenizer,
+                    request_metadata,
+                )
+                request_metadata.final_response = final_response.model_dump(
+                    exclude_none=True
+                )
 
         except GenerationError as e:
             yield f"data: {self._convert_generation_error_to_streaming_response(e)}\n\n"

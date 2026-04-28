@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import copy
 import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -509,6 +510,7 @@ class OpenAIServingChat(OpenAIServing):
         created_time = int(time.time())
         chunk_object_type: Final = "chat.completion.chunk"
         first_iteration = True
+        final_res: RequestOutput | None = None
 
         # Send response for each token for each request.n (index)
         num_choices = 1 if request.n is None else request.n
@@ -583,6 +585,10 @@ class OpenAIServingChat(OpenAIServing):
 
         try:
             async for res in result_generator:
+                if final_res is None:
+                    final_res = copy.deepcopy(res)
+                else:
+                    final_res.add(res, aggregate=True)
                 if res.prompt_token_ids is not None:
                     num_prompt_tokens = len(res.prompt_token_ids)
                     if res.encoder_prompt_token_ids is not None:
@@ -1237,6 +1243,26 @@ class OpenAIServingChat(OpenAIServing):
                 total_tokens=num_prompt_tokens + num_completion_tokens,
             )
 
+            if final_res is not None:
+                async def final_res_generator() -> AsyncGenerator[RequestOutput, None]:
+                    yield final_res
+
+                final_response = await self.chat_completion_full_generator(
+                    request,
+                    final_res_generator(),
+                    request_id,
+                    model_name,
+                    conversation,
+                    tokenizer,
+                    request_metadata,
+                    reasoning_parser,
+                    created_time=created_time,
+                )
+                if isinstance(final_response, ChatCompletionResponse):
+                    request_metadata.final_response = final_response.model_dump(
+                        exclude_none=True
+                    )
+
             # Log complete streaming response if output logging is enabled
             if self.enable_log_outputs and self.request_logger:
                 # Log the complete response for each choice
@@ -1274,10 +1300,11 @@ class OpenAIServingChat(OpenAIServing):
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
         reasoning_parser: ReasoningParser | None = None,
+        created_time: int | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         from vllm.tokenizers.mistral import MistralTokenizer
 
-        created_time = int(time.time())
+        created_time = created_time or int(time.time())
         final_res: RequestOutput | None = None
 
         try:

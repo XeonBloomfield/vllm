@@ -241,6 +241,13 @@ def test_default_chat_template_kwargs_complex(serve_parser):
     }
 
 
+def test_request_response_output_dir(serve_parser):
+    args = serve_parser.parse_args(
+        args=["--request-response-output-dir", "output"]
+    )
+    assert args.request_response_output_dir == "output"
+
+
 def test_default_chat_template_kwargs_default_none(serve_parser):
     """Ensure default_chat_template_kwargs defaults to None"""
     args = serve_parser.parse_args(args=[])
